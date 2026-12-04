@@ -3,7 +3,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use sadmin2::action_types::{
-    IClientAction, IGenerateKey, ILogin, IRequestAuthStatus, IServerAction, Ref,
+    IAuthStatus, IClientAction, IGenerateKey, ILogin, IRequestAuthStatus, IServerAction, Ref,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -169,6 +169,9 @@ pub struct Connection {
     otp: bool,
     pwd: bool,
     pub user: Option<String>,
+    /// Last known permission bits for the session, used by commands to skip
+    /// requests the user is not allowed to make.
+    pub auth: IAuthStatus,
     pub server_host: String,
     pub server_port: u16,
     pub server_insecure: bool,
@@ -225,6 +228,7 @@ impl Connection {
             otp: false,
             pwd: false,
             user: None,
+            auth: Default::default(),
             server_host,
             server_port: config.server_port,
             server_insecure: config.server_insecure == Some(true),
@@ -237,9 +241,10 @@ impl Connection {
 
         match con.recv().await? {
             IServerAction::AuthStatus(s) => {
-                con.user = s.user;
+                con.user = s.user.clone();
                 con.pwd = s.pwd;
                 con.otp = s.otp;
+                con.auth = s;
             }
             _ => bail!("Expected auth status"),
         }
@@ -489,7 +494,7 @@ impl Connection {
                 res.message.as_deref().unwrap_or_default()
             )
         }
-        let session = res.session.unwrap();
+        let session = res.session.clone().unwrap();
 
         std::fs::create_dir_all(self.cookie_file.parent().context("Expected parent")?)?;
         let mut opt = OpenOptions::new();
@@ -525,6 +530,7 @@ impl Connection {
         self.otp = res.otp;
         self.pwd = res.pwd;
         self.user = Some(user);
+        self.auth = res;
 
         Ok(())
     }

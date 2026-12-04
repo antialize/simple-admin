@@ -32,6 +32,7 @@ pub async fn get_auth(state: &State, host: Option<&str>, sid: Option<&str>) -> R
                 otp: true,
                 docker_pull: content.docker_pull,
                 docker_push: content.docker_push,
+                deployments_view: content.deployments_view,
                 session: Some(sid.to_string()),
                 ..Default::default()
             })
@@ -87,6 +88,7 @@ pub async fn get_auth(state: &State, host: Option<&str>, sid: Option<&str>) -> R
                         docker_pull: true,
                         docker_push: true,
                         docker_deploy: true,
+                        deployments_view: true,
                         admin: true,
                         auth: true,
                         pwd,
@@ -145,6 +147,12 @@ pub async fn get_auth(state: &State, host: Option<&str>, sid: Option<&str>) -> R
                 && otp
                 && (content.admin || content.docker_deploy || content.docker_push),
             docker_deploy: pwd && otp && (content.admin || content.docker_deploy),
+            deployments_view: pwd
+                && otp
+                && (content.admin
+                    || content.docker_deploy
+                    || content.docker_push
+                    || content.deployments_view),
             sslname: if pwd && otp { content.sslname } else { None },
             session: Some(sid.to_string()),
             auth_days,

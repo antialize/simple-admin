@@ -309,7 +309,11 @@ pub async fn list_deployments(config: Config, args: ListDeployments) -> Result<(
     c.send(&IClientAction::RequestInitialState(IRequestInitialState {}))
         .await?;
 
-    let mut got_list = if args.porcelain.is_some() {
+    // The image tag list is used to annotate deployments with pinned-tag
+    // information.  It requires docker pull rights; without them the server
+    // refuses the request and closes the connection, so a deployments-view-
+    // only user must skip it and render without that annotation.
+    let mut got_list = if args.porcelain.is_some() || !c.auth.docker_pull {
         true
     } else {
         c.send(&IClientAction::DockerListImageTags(IDockerListImageTags {

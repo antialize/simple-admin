@@ -29,6 +29,9 @@ pub struct UserContent {
     pub docker_push: bool,
     #[serde(default)]
     pub docker_deploy: bool,
+    /// Read-only access to list-deployments (see `IAuthStatus.deployments_view`).
+    #[serde(default)]
+    pub deployments_view: bool,
     #[serde(default)]
     pub sslname: Option<String>,
     #[serde(default)]
