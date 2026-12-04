@@ -42,7 +42,7 @@ path = "src/bin/server/main.rs"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal", "user", "fs", "event", "socket", "uio", "term"] }
+nix = { version = "0.32", default-features = false, features = ["signal", "user", "fs", "event", "socket", "uio", "term"] }
 rust-ini = "0.21"
 
 [dependencies]
@@ -90,6 +90,5 @@ totp-rs= {version="6", features = ["otpauth"], optional = true}
 tower-http = {version = "0.7", features = ["cors"], optional = true}
 ts-rs = {version="12", features = ["serde-compat", "chrono-impl", "serde-json-impl", "no-serde-warnings", "indexmap-impl"]}
 uuid = {version="1", features = ["v4", "serde"], optional = true}
-webpki = "0.22"
 webpki-roots = "1"
 zip = {version= "9",  default-features = false, features=['deflate']}
