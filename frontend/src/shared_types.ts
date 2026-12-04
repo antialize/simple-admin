@@ -370,6 +370,7 @@ export type IAuthStatus = {
     dockerPull: boolean;
     dockerPush: boolean;
     dockerDeploy: boolean;
+    deploymentsView: boolean;
     session: string | null;
     sslname: string | null;
     authDays: number | null;

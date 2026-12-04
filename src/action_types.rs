@@ -634,6 +634,11 @@ pub struct IAuthStatus {
     pub docker_push: bool,
     #[serde(default)]
     pub docker_deploy: bool,
+    /// Read-only access to the deployment list (list-deployments and its
+    /// history variant).  Implied for anyone with docker push/deploy/admin
+    /// rights.  Users with only this flag cannot mutate anything.
+    #[serde(default)]
+    pub deployments_view: bool,
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]

@@ -1822,7 +1822,8 @@ os.execv(sys.argv[1], sys.argv[1:])
                 redploy_service(state, self, act).await?;
             }
             IClientAction::DockerListDeployments(act) => {
-                if !self.get_auth().docker_push {
+                let auth = self.get_auth();
+                if !auth.docker_push && !auth.deployments_view {
                     self.close(403).await?;
                     return Ok(());
                 };
@@ -1830,7 +1831,8 @@ os.execv(sys.argv[1], sys.argv[1:])
                 list_deployments(&rt, state, self, act).await?;
             }
             IClientAction::DockerListDeploymentHistory(act) => {
-                if !self.get_auth().docker_push {
+                let auth = self.get_auth();
+                if !auth.docker_push && !auth.deployments_view {
                     self.close(403).await?;
                     return Ok(());
                 };
