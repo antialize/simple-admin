@@ -737,17 +737,7 @@ async fn nfs_group_ca(state: &State, group: &str) -> Result<(String, String)> {
         None => {
             info!("Generating NFS CA key for group {group}");
             let generated = crt::generate_key().await?;
-            query!(
-                "INSERT IGNORE INTO kvp (`key`, `value`) VALUES (?,?)",
-                &key_kvp,
-                &generated
-            )
-            .execute(&state.db)
-            .await?;
-            query!("SELECT `value` FROM `kvp` WHERE `key` = ?", &key_kvp)
-                .fetch_one(&state.db)
-                .await?
-                .value
+            db::kvp_get_or_insert(&state.db, &key_kvp, &generated).await?
         }
     };
     let ca_crt = match query!("SELECT `value` FROM `kvp` WHERE `key` = ?", &crt_kvp)
@@ -758,17 +748,7 @@ async fn nfs_group_ca(state: &State, group: &str) -> Result<(String, String)> {
         None => {
             info!("Generating NFS CA cert for group {group}");
             let generated = crt::generate_ca_crt_ex(&ca_key, true).await?;
-            query!(
-                "INSERT IGNORE INTO kvp (`key`, `value`) VALUES (?,?)",
-                &crt_kvp,
-                &generated
-            )
-            .execute(&state.db)
-            .await?;
-            query!("SELECT `value` FROM `kvp` WHERE `key` = ?", &crt_kvp)
-                .fetch_one(&state.db)
-                .await?
-                .value
+            db::kvp_get_or_insert(&state.db, &crt_kvp, &generated).await?
         }
     };
     Ok((ca_key, ca_crt))
