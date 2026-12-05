@@ -93,7 +93,13 @@ async fn main() -> Result<()> {
 
     let next_object_id = db::setup(&db).await?;
 
-    let docker = docker::Docker::new(&db).await?;
+    let ca_crt2 = config
+        .ca_crt2
+        .as_deref()
+        .map(crt::normalize_single_cert)
+        .transpose()
+        .context("Invalid caCrt2 in config.json")?;
+    let docker = docker::Docker::new(&db, ca_crt2).await?;
 
     let state = Arc::new(State {
         db,

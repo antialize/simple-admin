@@ -213,11 +213,16 @@ impl WebClient {
         let ca_key = &state.docker.ca_key;
         let ca_crt = &state.docker.ca_crt;
         let key = crt::generate_key().await?;
-        let srs = crt::generate_srs(&key, &format!("{sslname}.user")).await?;
-        let crt = crt::generate_crt(ca_key, ca_crt, &srs, &[], auth_days).await?;
+        let name = format!("{sslname}.user");
+        let srs = crt::generate_srs(&key, &name).await?;
+        let crt = crt::generate_crt(ca_key, ca_crt, &srs, &name, &[], auth_days).await?;
         let mut res = IGenerateKeyRes {
             r#ref: act.r#ref,
-            ca_pem: ca_crt.clone(),
+            // The old root stays first, since readers that only parse one cert use that one
+            ca_pem: match &state.docker.ca_crt2 {
+                Some(ca_crt2) => format!("{}\n{ca_crt2}", ca_crt.trim_end()),
+                None => ca_crt.clone(),
+            },
             key,
             crt,
             ssh_crt: None,

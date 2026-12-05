@@ -290,10 +290,12 @@ pub struct Docker {
     idc: AtomicI64,
     pub ca_key: String,
     pub ca_crt: String,
+    /// Public certificate of an additional trusted root, see `Config::ca_crt2`
+    pub ca_crt2: Option<String>,
 }
 
 impl Docker {
-    pub async fn new(db: &SqlitePool) -> Result<Docker> {
+    pub async fn new(db: &SqlitePool, ca_crt2: Option<String>) -> Result<Docker> {
         let r = query!("SELECT `value` FROM `kvp` WHERE `key` = ?", "ca_key")
             .fetch_optional(db)
             .await?;
@@ -333,6 +335,7 @@ impl Docker {
         Ok(Docker {
             idc: Default::default(),
             ca_crt,
+            ca_crt2,
             ca_key,
         })
     }
@@ -420,6 +423,9 @@ async fn deploy_server_inner2(
     let mut extra_env = HashMap::new();
     if description_template.contains("ssl_service") {
         variables.insert("ca_pem".into(), "TEMP".into());
+        if state.docker.ca_crt2.is_some() {
+            variables.insert("ca_pem2".into(), "TEMP".into());
+        }
         variables.insert("ssl_key".into(), "TEMP".into());
         variables.insert("ssl_pem".into(), "TEMP".into());
         let description_str =
@@ -433,7 +439,8 @@ async fn deploy_server_inner2(
             let ca_key = &state.docker.ca_key;
             let ca_crt = &state.docker.ca_crt;
             let my_key = crt::generate_key().await.context("generate_key")?;
-            let my_srs = crt::generate_srs(&my_key, &format!("{ssl_identity}.{ssl_service}"))
+            let my_name = format!("{ssl_identity}.{ssl_service}");
+            let my_srs = crt::generate_srs(&my_key, &my_name)
                 .await
                 .context("generate_srs")?;
 
@@ -442,18 +449,23 @@ async fn deploy_server_inner2(
                 Some(Subcert::More(vec)) => vec,
                 None => Vec::new(),
             };
-            let my_crt = crt::generate_crt(ca_key, ca_crt, &my_srs, &ssl_subcerts, 999)
+            let my_crt = crt::generate_crt(ca_key, ca_crt, &my_srs, &my_name, &ssl_subcerts, 999)
                 .await
                 .context("generate_crt")?;
             variables.insert("ca_pem".into(), crt::strip(ca_crt).to_string().into());
             variables.insert("ssl_key".into(), crt::strip(&my_key).to_string().into());
             variables.insert("ssl_pem".into(), crt::strip(&my_crt).to_string().into());
             extra_env.insert("CA_PEM".to_string(), crt::strip(ca_crt).to_string());
+            if let Some(ca_crt2) = &state.docker.ca_crt2 {
+                variables.insert("ca_pem2".into(), crt::strip(ca_crt2).to_string().into());
+                extra_env.insert("CA_PEM2".to_string(), crt::strip(ca_crt2).to_string());
+            }
             let service_uc = ssl_service.to_uppercase();
             extra_env.insert(format!("{service_uc}_KEY"), crt::strip(&my_key).to_string());
             extra_env.insert(format!("{service_uc}_PEM"), crt::strip(&my_crt).to_string());
         } else {
             variables.remove("ca_pem");
+            variables.remove("ca_pem2");
             variables.remove("ssl_key");
             variables.remove("ssl_pem");
         }

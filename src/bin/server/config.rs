@@ -30,6 +30,12 @@ pub struct Config {
     pub vanta_hosts_resource: Option<String>,
     #[serde(default)]
     pub vanta_developer_resource: Option<String>,
+    /// Public certificate (PEM) of a second trusted root, handed to services as
+    /// `CA_PEM2` and appended to the CA bundle given to users. Used to roll out a
+    /// new root (e.g. ML-DSA) before anything is issued from it. Never put the
+    /// root's private key on this server.
+    #[serde(default)]
+    pub ca_crt2: Option<String>,
 }
 
 pub fn read_config() -> Result<Config> {

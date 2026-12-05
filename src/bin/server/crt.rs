@@ -21,6 +21,22 @@ pub fn strip(crt: &str) -> &str {
     ans
 }
 
+/// Validate the shape of a single PEM certificate supplied by the operator
+/// and return it with exactly one trailing newline.
+pub fn normalize_single_cert(pem: &str) -> Result<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let pem = pem.replace("\r\n", "\n");
+    let pem = pem.trim();
+    if !pem.starts_with(BEGIN) || !pem.ends_with(END) {
+        bail!("Expected a PEM encoded certificate");
+    }
+    if pem.matches(BEGIN).count() != 1 {
+        bail!("Expected exactly one certificate");
+    }
+    Ok(format!("{pem}\n"))
+}
+
 pub async fn generate_key() -> Result<String> {
     let res = tokio::process::Command::new("openssl")
         .args([
@@ -104,14 +120,17 @@ pub async fn generate_srs(key: &str, cn: &str) -> Result<String> {
     Ok(String::from_utf8(res.stdout)?)
 }
 
+/// Sign `srs` with the CA. The certificate identity `name` (also the CN of the
+/// CSR) is repeated as a dNSName SAN, so verifiers can move from the CN to the SAN.
 pub async fn generate_crt(
     ca_key: &str,
     ca_crt: &str,
     srs: &str,
+    name: &str,
     subcerts: &[String],
     timeout_days: u32,
 ) -> Result<String> {
-    generate_crt_san(ca_key, ca_crt, srs, subcerts, &[], timeout_days).await
+    generate_crt_inner(ca_key, ca_crt, srs, Some(name), subcerts, &[], timeout_days).await
 }
 
 pub async fn generate_crt_san(
@@ -122,6 +141,36 @@ pub async fn generate_crt_san(
     sans: &[String],
     timeout_days: u32,
 ) -> Result<String> {
+    generate_crt_inner(ca_key, ca_crt, srs, None, subcerts, sans, timeout_days).await
+}
+
+/// Names that can be written to an openssl config file and a dNSName without escaping
+fn is_safe_san_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._~@+-".contains(c))
+}
+
+async fn generate_crt_inner(
+    ca_key: &str,
+    ca_crt: &str,
+    srs: &str,
+    identity: Option<&str>,
+    subcerts: &[String],
+    sans: &[String],
+    timeout_days: u32,
+) -> Result<String> {
+    let identity = identity.filter(|v| {
+        let ok = is_safe_san_name(v);
+        if !ok {
+            log::warn!(
+                "Not adding SAN for certificate name {v:?}, it contains unsupported characters"
+            );
+        }
+        ok
+    });
     let mut t1 = NamedTempFile::new()?;
     let mut t2 = NamedTempFile::new()?;
     let mut t3 = NamedTempFile::new()?;
@@ -152,6 +201,13 @@ nameConstraints = critical")?;
         for v in subcerts {
             write!(&mut t3, ", permitted;DNS:{v}")?;
         }
+        writeln!(&mut t3)?;
+        if let Some(identity) = identity {
+            write!(
+                &mut t3,
+                "subjectAltName = @sadmin_san\n\n[sadmin_san]\nDNS.1 = {identity}\n"
+            )?;
+        }
         cmd.arg("-extfile");
         cmd.arg(t3.path());
     } else if !sans.is_empty() {
@@ -170,6 +226,13 @@ subjectAltName = "
             }
             write!(&mut t3, "DNS:{v}")?;
         }
+        cmd.arg("-extfile");
+        cmd.arg(t3.path());
+    } else if let Some(identity) = identity {
+        write!(
+            &mut t3,
+            "subjectAltName = @sadmin_san\n\n[sadmin_san]\nDNS.1 = {identity}\n"
+        )?;
         cmd.arg("-extfile");
         cmd.arg(t3.path());
     }
@@ -261,5 +324,81 @@ mod tests {
             strip("-----BEGIN EC PRIVATE KEY-----\nX\nY\n-----END EC PRIVATE KEY-----"),
             "X\nY"
         );
+    }
+
+    #[tokio::test]
+    async fn test_generate_crt_adds_san() {
+        async fn dump(crt: &str) -> String {
+            let mut child = tokio::process::Command::new("openssl")
+                .args(["x509", "-noout", "-text"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, crt.as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        let ca_key = generate_key().await.unwrap();
+        let ca_crt = generate_ca_crt(&ca_key).await.unwrap();
+        let key = generate_key().await.unwrap();
+
+        let name = "production.rustweb";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let text = dump(
+            &generate_crt(&ca_key, &ca_crt, &srs, name, &[], 1)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(text.contains("DNS:production.rustweb"), "{text}");
+        assert!(text.contains("CN"), "{text}");
+
+        let name = "a.computestarter";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let subcerts = vec![".a.job".to_string()];
+        let text = dump(
+            &generate_crt(&ca_key, &ca_crt, &srs, name, &subcerts, 1)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(text.contains("DNS:a.computestarter"), "{text}");
+        assert!(text.contains("CA:TRUE"), "{text}");
+        assert!(text.contains("DNS:.a.job"), "{text}");
+
+        // Names that cannot be represented safely only get a CN, as before
+        let name = "x,y.user";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let text = dump(
+            &generate_crt(&ca_key, &ca_crt, &srs, name, &[], 1)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!text.contains("Subject Alternative Name"), "{text}");
+    }
+
+    #[test]
+    fn test_normalize_single_cert() {
+        let one = "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----";
+        assert_eq!(
+            normalize_single_cert(&format!("\n{one}\n\n")).unwrap(),
+            format!("{one}\n")
+        );
+        assert!(normalize_single_cert(&format!("{one}\n{one}\n")).is_err());
+        assert!(
+            normalize_single_cert(
+                "-----BEGIN EC PRIVATE KEY-----\nX\n-----END EC PRIVATE KEY-----"
+            )
+            .is_err()
+        );
+        assert!(normalize_single_cert("").is_err());
     }
 }
