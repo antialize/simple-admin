@@ -747,7 +747,7 @@ async fn nfs_group_ca(state: &State, group: &str) -> Result<(String, String)> {
         Some(r) => r.value,
         None => {
             info!("Generating NFS CA cert for group {group}");
-            let generated = crt::generate_ca_crt_ex(&ca_key, true).await?;
+            let generated = crt::generate_ca_crt(&ca_key).await?;
             db::kvp_get_or_insert(&state.db, &crt_kvp, &generated).await?
         }
     };

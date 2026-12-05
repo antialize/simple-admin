@@ -44,22 +44,11 @@ pub async fn generate_key() -> Result<String> {
 }
 
 pub async fn generate_ca_crt(key: &str) -> Result<String> {
-    generate_ca_crt_ex(key, false).await
-}
-
-pub async fn generate_ca_crt_ex(key: &str, nfs: bool) -> Result<String> {
     let mut t1 = NamedTempFile::new()?;
-    if nfs {
-        t1.write_all(
-            "[req]\nprompt = no\ndistinguished_name = distinguished_name\nx509_extensions = v3_ca\n[distinguished_name]\nC=US\n[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n"
-                .as_bytes(),
-        )?;
-    } else {
-        t1.write_all(
-            "[req]\nprompt = no\ndistinguished_name = distinguished_name\n[distinguished_name]\nC=US\n"
-                .as_bytes(),
-        )?;
-    }
+    t1.write_all(
+        "[req]\nprompt = no\ndistinguished_name = distinguished_name\nx509_extensions = v3_ca\n[distinguished_name]\nC=US\n[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n"
+            .as_bytes(),
+    )?;
 
     let mut t2 = NamedTempFile::new()?;
     t2.write_all(key.as_bytes())?;
@@ -141,7 +130,12 @@ pub async fn generate_crt_san(
     cmd.arg(t2.path());
     cmd.arg("-CAkey");
     cmd.arg(t4.path());
+    // The default serial file is derived from the CA path by replacing its extension,
+    // which for our temp files is a shared /tmp/.srl that concurrent calls race on
+    let serial_dir = TempDir::new()?;
     cmd.arg("-CAcreateserial");
+    cmd.arg("-CAserial");
+    cmd.arg(serial_dir.path().join("ca.srl"));
     cmd.arg("-out");
     cmd.arg("-");
     if !subcerts.is_empty() {
@@ -261,5 +255,30 @@ mod tests {
             strip("-----BEGIN EC PRIVATE KEY-----\nX\nY\n-----END EC PRIVATE KEY-----"),
             "X\nY"
         );
+    }
+
+    #[tokio::test]
+    async fn test_generated_ca_verifies() {
+        let ca_key = generate_key().await.unwrap();
+        let ca_crt = generate_ca_crt(&ca_key).await.unwrap();
+        let key = generate_key().await.unwrap();
+        let name = "production.rustweb";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let crt = generate_crt(&ca_key, &ca_crt, &srs, &[], 1).await.unwrap();
+
+        let mut ca_file = NamedTempFile::new().unwrap();
+        ca_file.write_all(ca_crt.as_bytes()).unwrap();
+        let mut crt_file = NamedTempFile::new().unwrap();
+        crt_file.write_all(crt.as_bytes()).unwrap();
+        for purpose in ["sslclient", "sslserver"] {
+            let res = tokio::process::Command::new("openssl")
+                .args(["verify", "-purpose", purpose, "-CAfile"])
+                .arg(ca_file.path())
+                .arg(crt_file.path())
+                .output()
+                .await
+                .unwrap();
+            assert!(res.status.success(), "{purpose}: {res:?}");
+        }
     }
 }
