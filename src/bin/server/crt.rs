@@ -93,14 +93,17 @@ pub async fn generate_srs(key: &str, cn: &str) -> Result<String> {
     Ok(String::from_utf8(res.stdout)?)
 }
 
+/// Sign `srs` with the CA. The certificate identity `name` (also the CN of the
+/// CSR) is repeated as a dNSName SAN, so verifiers can move from the CN to the SAN.
 pub async fn generate_crt(
     ca_key: &str,
     ca_crt: &str,
     srs: &str,
+    name: &str,
     subcerts: &[String],
     timeout_days: u32,
 ) -> Result<String> {
-    generate_crt_san(ca_key, ca_crt, srs, subcerts, &[], timeout_days).await
+    generate_crt_inner(ca_key, ca_crt, srs, Some(name), subcerts, &[], timeout_days).await
 }
 
 pub async fn generate_crt_san(
@@ -111,6 +114,39 @@ pub async fn generate_crt_san(
     sans: &[String],
     timeout_days: u32,
 ) -> Result<String> {
+    generate_crt_inner(ca_key, ca_crt, srs, None, subcerts, sans, timeout_days).await
+}
+
+/// Is the name valid as a dNSName. Strict TLS libraries such as rustls ignore those that are
+/// not. The valid ones can also be written to an openssl config file without escaping
+fn is_dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
+async fn generate_crt_inner(
+    ca_key: &str,
+    ca_crt: &str,
+    srs: &str,
+    identity: Option<&str>,
+    subcerts: &[String],
+    sans: &[String],
+    timeout_days: u32,
+) -> Result<String> {
+    let identity = identity.filter(|v| {
+        let ok = is_dns_name(v);
+        if !ok {
+            log::warn!("Not adding SAN for certificate name {v:?}, it is not a valid DNS name");
+        }
+        ok
+    });
     let mut t1 = NamedTempFile::new()?;
     let mut t2 = NamedTempFile::new()?;
     let mut t3 = NamedTempFile::new()?;
@@ -146,6 +182,13 @@ nameConstraints = critical")?;
         for v in subcerts {
             write!(&mut t3, ", permitted;DNS:{v}")?;
         }
+        writeln!(&mut t3)?;
+        if let Some(identity) = identity {
+            write!(
+                &mut t3,
+                "subjectAltName = @sadmin_san\n\n[sadmin_san]\nDNS.1 = {identity}\n"
+            )?;
+        }
         cmd.arg("-extfile");
         cmd.arg(t3.path());
     } else if !sans.is_empty() {
@@ -164,6 +207,13 @@ subjectAltName = "
             }
             write!(&mut t3, "DNS:{v}")?;
         }
+        cmd.arg("-extfile");
+        cmd.arg(t3.path());
+    } else if let Some(identity) = identity {
+        write!(
+            &mut t3,
+            "subjectAltName = @sadmin_san\n\n[sadmin_san]\nDNS.1 = {identity}\n"
+        )?;
         cmd.arg("-extfile");
         cmd.arg(t3.path());
     }
@@ -258,13 +308,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_generate_crt_adds_san() {
+        async fn dump(crt: &str) -> String {
+            let mut child = tokio::process::Command::new("openssl")
+                .args(["x509", "-noout", "-text"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, crt.as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        let ca_key = generate_key().await.unwrap();
+        let ca_crt = generate_ca_crt(&ca_key).await.unwrap();
+        let key = generate_key().await.unwrap();
+
+        let name = "production.rustweb";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let text = dump(
+            &generate_crt(&ca_key, &ca_crt, &srs, name, &[], 1)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(text.contains("DNS:production.rustweb"), "{text}");
+        assert!(text.contains("CN"), "{text}");
+
+        let name = "a.computestarter";
+        let srs = generate_srs(&key, name).await.unwrap();
+        let subcerts = vec![".a.job".to_string()];
+        let text = dump(
+            &generate_crt(&ca_key, &ca_crt, &srs, name, &subcerts, 1)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(text.contains("DNS:a.computestarter"), "{text}");
+        assert!(text.contains("CA:TRUE"), "{text}");
+        assert!(text.contains("DNS:.a.job"), "{text}");
+
+        // Names that are not valid DNS names only get a CN, as before
+        for name in ["x,y.user", "me.33.cron~ssh.user"] {
+            let srs = generate_srs(&key, name).await.unwrap();
+            let text = dump(
+                &generate_crt(&ca_key, &ca_crt, &srs, name, &[], 1)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(!text.contains("Subject Alternative Name"), "{text}");
+            assert!(text.contains(name), "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_generated_ca_verifies() {
         let ca_key = generate_key().await.unwrap();
         let ca_crt = generate_ca_crt(&ca_key).await.unwrap();
         let key = generate_key().await.unwrap();
         let name = "production.rustweb";
         let srs = generate_srs(&key, name).await.unwrap();
-        let crt = generate_crt(&ca_key, &ca_crt, &srs, &[], 1).await.unwrap();
+        let crt = generate_crt(&ca_key, &ca_crt, &srs, name, &[], 1)
+            .await
+            .unwrap();
 
         let mut ca_file = NamedTempFile::new().unwrap();
         ca_file.write_all(ca_crt.as_bytes()).unwrap();
@@ -279,6 +392,23 @@ mod tests {
                 .await
                 .unwrap();
             assert!(res.status.success(), "{purpose}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn test_is_dns_name() {
+        for name in ["production.rustweb", "a_b.33.schedule-cron-ssh.user"] {
+            assert!(is_dns_name(name), "{name}");
+        }
+        for name in [
+            "a.33.cron~ssh.user",
+            "a@b.user",
+            "a..user",
+            "a.-b",
+            "a.b-",
+            "",
+        ] {
+            assert!(!is_dns_name(name), "{name}");
         }
     }
 }

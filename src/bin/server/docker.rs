@@ -433,7 +433,8 @@ async fn deploy_server_inner2(
             let ca_key = &state.docker.ca_key;
             let ca_crt = &state.docker.ca_crt;
             let my_key = crt::generate_key().await.context("generate_key")?;
-            let my_srs = crt::generate_srs(&my_key, &format!("{ssl_identity}.{ssl_service}"))
+            let my_name = format!("{ssl_identity}.{ssl_service}");
+            let my_srs = crt::generate_srs(&my_key, &my_name)
                 .await
                 .context("generate_srs")?;
 
@@ -442,7 +443,7 @@ async fn deploy_server_inner2(
                 Some(Subcert::More(vec)) => vec,
                 None => Vec::new(),
             };
-            let my_crt = crt::generate_crt(ca_key, ca_crt, &my_srs, &ssl_subcerts, 999)
+            let my_crt = crt::generate_crt(ca_key, ca_crt, &my_srs, &my_name, &ssl_subcerts, 999)
                 .await
                 .context("generate_crt")?;
             variables.insert("ca_pem".into(), crt::strip(ca_crt).to_string().into());
