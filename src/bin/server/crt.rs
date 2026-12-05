@@ -26,6 +26,7 @@ pub fn strip(crt: &str) -> &str {
 pub fn normalize_single_cert(pem: &str) -> Result<String> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
+    let pem = pem.replace("\r\n", "\n");
     let pem = pem.trim();
     if !pem.starts_with(BEGIN) || !pem.ends_with(END) {
         bail!("Expected a PEM encoded certificate");
