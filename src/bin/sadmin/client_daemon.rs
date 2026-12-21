@@ -2031,7 +2031,12 @@ pub async fn client_daemon(config: Config, args: ClientDaemon) -> Result<()> {
 
     root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|v| v.to_owned()));
 
-    let client_config = rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("Rustls crypto provider is not installed")?
+        .clone();
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Configuring TLS protocol versions")?
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(client_config));

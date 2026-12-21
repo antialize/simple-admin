@@ -103,8 +103,7 @@ pub fn validate_password(provided: &str, hash: &str) -> Result<bool> {
 }
 
 pub fn validate_otp(token: &str, base32_secret: &str) -> Result<bool> {
-    let otp_secret = base32::decode(base32::Alphabet::Rfc4648 { padding: false }, base32_secret)
-        .context("base32-error")?;
+    let otp_secret = totp_rs::Secret::try_from_base32(base32_secret).context("base32-error")?;
     let totp = totp_rs::Builder::new().with_secret(otp_secret).build()?;
     Ok(totp.check_current(token).is_some())
 }
@@ -144,21 +143,24 @@ mod tests {
         let (secret, _) = generate_otp_secret("monkey".to_string())?;
 
         let token = {
-            let otp_secret = base32::decode(base32::Alphabet::Rfc4648 { padding: false }, &secret)
-                .context("base32-error")?;
+            let otp_secret = totp_rs::Secret::try_from_base32(&secret).context("base32-error")?;
             let totp = totp_rs::Builder::new().with_secret(otp_secret).build()?;
             totp.generate_current().to_string()
         };
         assert!(!validate_otp("0000009", &secret)?);
         assert!(validate_otp(&token, &secret)?);
 
-        let otp_secret = base32::decode(
-            base32::Alphabet::Rfc4648 { padding: false },
+        let otp_secret = totp_rs::Secret::try_from_base32(
             "ONKVAZKQIFBXIYZQKZKVUKLTI42SMNTSKQVCKM2SIVNUUL3XHE3A",
         )
         .context("base32-error")?;
         let totp = totp_rs::Builder::new().with_secret(otp_secret).build()?;
         assert_eq!(totp.generate(42 * 30).to_string(), "591527");
+        assert!(validate_otp(
+            &totp.generate_current().to_string(),
+            "ONKVAZKQIFBXIYZQKZKVUKLTI42SMNTSKQVCKM2SIVNUUL3XHE3B",
+        )?);
+        assert!(validate_otp("123456", "invalid!").is_err());
         Ok(())
     }
 

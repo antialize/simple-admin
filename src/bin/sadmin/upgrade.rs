@@ -152,7 +152,7 @@ pub async fn setup(_: Setup) -> Result<()> {
         b"[Unit]
 Description=Simple admin client
 Requires=simpleadmin-persist.service
-After=network.target
+After=network.target simpleadmin-persist.service
 
 [Service]
 WatchdogSec=400s

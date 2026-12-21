@@ -1041,7 +1041,12 @@ fn load_acceptor() -> Result<TlsAcceptor> {
         .context("Unable to load chained.pem")?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file("domain.key").context("Unable to load domain.key")?;
-    let config = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("Rustls crypto provider is not installed")?
+        .clone();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Configuring TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
