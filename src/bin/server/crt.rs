@@ -64,7 +64,7 @@ pub async fn generate_key() -> Result<String> {
         .args([
             "ecparam",
             "-name",
-            "prime256v1",
+            "secp384r1",
             "-genkey",
             "-noout",
             "-out",
@@ -94,7 +94,8 @@ pub async fn generate_ca_crt(key: &str) -> Result<String> {
     let res = tokio::process::Command::new("openssl")
         .args(["req", "-x509", "-new", "-nodes", "-key"])
         .arg(t2.path())
-        .args(["-sha256", "-days", "9999", "-out", "-", "-config"])
+        .args(digest_arg(key).await?)
+        .args(["-days", "9999", "-out", "-", "-config"])
         .arg(t1.path())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
@@ -169,6 +170,36 @@ fn is_dns_name(name: &str) -> bool {
         })
 }
 
+/// The digest argument for openssl when signing with `key`. The default is SHA-256 for
+/// all curves, which is weaker than the larger ones.
+async fn digest_arg(key: &str) -> Result<Option<&'static str>> {
+    let mut t1 = NamedTempFile::new()?;
+    t1.write_all(key.as_bytes())?;
+    let res = tokio::process::Command::new("openssl")
+        .args(["pkey", "-noout", "-text_pub", "-in"])
+        .arg(t1.path())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .await?;
+    if !res.status.success() {
+        bail!(
+            "openssl exited with code {} in digest_arg: {}",
+            res.status,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let text = String::from_utf8_lossy(&res.stdout);
+    Ok(if text.contains("NIST CURVE: P-384") {
+        Some("-sha384")
+    } else if text.contains("NIST CURVE: P-521") {
+        Some("-sha512")
+    } else {
+        None
+    })
+}
+
 async fn generate_crt_inner(
     ca_key: &str,
     ca_crt: &str,
@@ -196,6 +227,9 @@ async fn generate_crt_inner(
     let mut cmd = tokio::process::Command::new("openssl");
     cmd.arg("x509");
     cmd.arg("-req");
+    if let Some(digest) = digest_arg(ca_key).await? {
+        cmd.arg(digest);
+    }
     cmd.arg("-days");
     cmd.arg(timeout_days.to_string());
     cmd.arg("-in");
@@ -730,6 +764,42 @@ pub(crate) mod tests {
                     .is_err(),
                 "{constraints}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_digest_matches_curve() {
+        for (curve, digest) in [
+            ("P-256", "ecdsa-with-SHA256"),
+            ("P-384", "ecdsa-with-SHA384"),
+        ] {
+            let res = tokio::process::Command::new("openssl")
+                .args(["genpkey", "-algorithm", "EC", "-pkeyopt"])
+                .arg(format!("ec_paramgen_curve:{curve}"))
+                .output()
+                .await
+                .unwrap();
+            let ca_key = String::from_utf8(res.stdout).unwrap();
+            let ca_crt = generate_ca_crt(&ca_key).await.unwrap();
+            let srs = generate_srs(&generate_key().await.unwrap(), "a.b")
+                .await
+                .unwrap();
+            let crt = generate_crt(&ca_key, &ca_crt, &srs, "a.b", &[], 1)
+                .await
+                .unwrap();
+            let mut f = NamedTempFile::new().unwrap();
+            f.write_all(crt.as_bytes()).unwrap();
+            let res = tokio::process::Command::new("openssl")
+                .args(["x509", "-noout", "-text", "-in"])
+                .arg(f.path())
+                .output()
+                .await
+                .unwrap();
+            let text = String::from_utf8(res.stdout).unwrap();
+            assert!(text.contains(digest), "{curve}: {text}");
+            // The key of the certificate itself
+            assert!(text.contains("NIST CURVE: P-384"), "{curve}: {text}");
+            assert!(verify(&ca_crt, &crt).await, "{curve}");
         }
     }
 
