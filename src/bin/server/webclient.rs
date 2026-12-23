@@ -211,15 +211,22 @@ impl WebClient {
             bail!("Missing . in sslname");
         }
         let has_ssh_caps = has_ssh_cap(&sslname);
-        let ca_key = &state.docker.ca_key;
-        let ca_crt = &state.docker.ca_crt;
+        let ca = &state.docker.issuer.certs;
         let key = crt::generate_key().await?;
         let name = format!("{sslname}.user");
         let srs = crt::generate_srs(&key, &name).await?;
-        let crt = crt::generate_crt(ca_key, ca_crt, &srs, &name, &[], auth_days).await?;
+        let crt = state
+            .docker
+            .issuer
+            .issue(&srs, &name, &[], auth_days)
+            .await?;
         let mut res = IGenerateKeyRes {
             r#ref: act.r#ref,
-            ca_pem: ca_crt.clone(),
+            // The primary root is first, since some readers only parse one certificate
+            ca_pem: match &state.docker.alt_ca {
+                Some(alt) => format!("{}\n{}", ca.bundle().trim_end(), alt.bundle()),
+                None => ca.bundle(),
+            },
             key,
             crt,
             ssh_crt: None,
