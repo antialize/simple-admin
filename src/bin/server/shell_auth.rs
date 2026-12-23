@@ -10,17 +10,17 @@ use crate::{db, state::State};
 
 /// Returns true when `sslname` grants the `ssh` capability.
 ///
-/// The sslname has the shape `user.uid.cap1~cap2~...` (see the equivalent
-/// parsing in `WebClient::handle_generate_key_inner`): the capability list is
-/// the part after the second `.` with individual capabilities separated by `~`.
-fn has_ssh_cap(sslname: &str) -> bool {
+/// The sslname has the shape `user.uid.cap1-cap2-...`: the capability list is
+/// the part after the second `.` with individual capabilities separated by `-`,
+/// or by `~` in older names, which is not valid in a DNS name.
+pub fn has_ssh_cap(sslname: &str) -> bool {
     let Some((_uname, rem)) = sslname.split_once('.') else {
         return false;
     };
     let Some((_uid, caps_string)) = rem.split_once('.') else {
         return false;
     };
-    caps_string.split('~').any(|v| v == "ssh")
+    caps_string.split(['-', '~']).any(|v| v == "ssh")
 }
 
 /// Check whether the given (already authenticated) user may open a shell or
@@ -108,4 +108,19 @@ async fn in_host_deploy_tree(state: &State, host_id: i64, target: i64) -> Result
         to_visit.extend(obj.content.depends_iter());
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_ssh_cap;
+
+    #[test]
+    fn ssh_cap_separators() {
+        for name in ["u.1.ssh", "u.1.schedule~cron~ssh", "u.1.schedule-cron-ssh"] {
+            assert!(has_ssh_cap(name), "{name}");
+        }
+        for name in ["ssh", "ssh.1", "u-ssh.1.cron", "u.1.cron-sshd", "u.1."] {
+            assert!(!has_ssh_cap(name), "{name}");
+        }
+    }
 }
