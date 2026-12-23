@@ -38,7 +38,7 @@ use crate::{
     get_auth::get_auth,
     hostclient::{HostClient, JobHandle},
     modified_files, msg, setup,
-    shell_auth::check_shell_run_auth,
+    shell_auth::{check_shell_run_auth, has_ssh_cap},
     state::{LoginAttempts, State},
     terminal,
     web_util::{ClientIp, WebError, request_logger},
@@ -207,17 +207,26 @@ impl WebClient {
         state: &State,
         act: IGenerateKey,
     ) -> Result<IGenerateKeyRes, anyhow::Error> {
-        let (_uname, rem) = sslname.split_once(".").context("Missing . in sslname")?;
-        let (_uid, caps_string) = rem.split_once(".").unwrap_or_default();
-        let has_ssh_caps = caps_string.split("~").any(|v| v == "ssh");
-        let ca_key = &state.docker.ca_key;
-        let ca_crt = &state.docker.ca_crt;
+        if !sslname.contains('.') {
+            bail!("Missing . in sslname");
+        }
+        let has_ssh_caps = has_ssh_cap(&sslname);
+        let ca = &state.docker.issuer.certs;
         let key = crt::generate_key().await?;
-        let srs = crt::generate_srs(&key, &format!("{sslname}.user")).await?;
-        let crt = crt::generate_crt(ca_key, ca_crt, &srs, &[], auth_days).await?;
+        let name = format!("{sslname}.user");
+        let srs = crt::generate_srs(&key, &name).await?;
+        let crt = state
+            .docker
+            .issuer
+            .issue(&srs, &name, &[], auth_days)
+            .await?;
         let mut res = IGenerateKeyRes {
             r#ref: act.r#ref,
-            ca_pem: ca_crt.clone(),
+            // The primary root is first, since some readers only parse one certificate
+            ca_pem: match &state.docker.alt_ca {
+                Some(alt) => format!("{}\n{}", ca.bundle().trim_end(), alt.bundle()),
+                None => ca.bundle(),
+            },
             key,
             crt,
             ssh_crt: None,

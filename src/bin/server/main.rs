@@ -93,7 +93,7 @@ async fn main() -> Result<()> {
 
     let next_object_id = db::setup(&db).await?;
 
-    let docker = docker::Docker::new(&db).await?;
+    let docker = docker::Docker::new(&db, &config).await?;
 
     let state = Arc::new(State {
         db,

@@ -454,6 +454,42 @@ pub async fn get_host_variables(
     Ok(Some(variables))
 }
 
+/// Store `value` under `key` unless the key already exists, and return the stored
+/// value. Concurrent callers all get the value of whichever was stored first.
+pub async fn kvp_get_or_insert(db: &SqlitePool, key: &str, value: &str) -> Result<String> {
+    // Not using query! since it does not support any of the sqlite syntaxes for this
+    sqlx::query("INSERT OR IGNORE INTO `kvp` (`key`, `value`) VALUES (?, ?)")
+        .bind(key)
+        .bind(value)
+        .execute(db)
+        .await?;
+    Ok(query!("SELECT `value` FROM `kvp` WHERE `key` = ?", key)
+        .fetch_one(db)
+        .await?
+        .value)
+}
+
+#[cfg(test)]
+mod kvp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_or_insert_keeps_first_value() {
+        // Each connection to :memory: is its own database, so only use one
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db.execute("CREATE TABLE `kvp` (`key` TEXT PRIMARY KEY, `value` TEXT)")
+            .await
+            .unwrap();
+        assert_eq!(kvp_get_or_insert(&db, "k", "a").await.unwrap(), "a");
+        assert_eq!(kvp_get_or_insert(&db, "k", "b").await.unwrap(), "a");
+        assert_eq!(kvp_get_or_insert(&db, "other", "b").await.unwrap(), "b");
+    }
+}
+
 // #[cfg(test)]
 // mod tests {
 //     use std::str::FromStr;

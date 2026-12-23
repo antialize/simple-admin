@@ -5,6 +5,7 @@ use crate::{
         IDockerListDeployments, IDockerListDeploymentsRes, IServerAction, IServiceDeployStart,
         IServiceRedeployStart, Ref,
     },
+    config::Config,
     crt, crypt, db,
     state::State,
     webclient::{self, WebClient},
@@ -288,12 +289,41 @@ pub async fn docker_prune(state: Arc<State>, run_token: RunToken) -> Result<()> 
 
 pub struct Docker {
     idc: AtomicI64,
-    pub ca_key: String,
-    pub ca_crt: String,
+    /// The primary CA
+    pub issuer: crt::Issuer,
+    /// A CA that is trusted but not issued from
+    pub alt_ca: Option<crt::CaCerts>,
 }
 
 impl Docker {
-    pub async fn new(db: &SqlitePool) -> Result<Docker> {
+    pub async fn new(db: &SqlitePool, config: &Config) -> Result<Docker> {
+        let issuer = match (&config.ca_crt, &config.signing_crt, &config.signing_key) {
+            (Some(root), Some(signing), Some(key)) => {
+                crt::Issuer::from_intermediate(root, signing, key)
+                    .await
+                    .context("Invalid caCrt, signingCrt or signingKey in config.json")?
+            }
+            (None, None, None) => Self::db_issuer(db).await?,
+            _ => bail!("caCrt, signingCrt and signingKey in config.json must be set together"),
+        };
+        let alt_ca = match (&config.ca_crt2, &config.signing_crt2) {
+            (Some(root), signing) => Some(
+                crt::CaCerts::new(root, signing.as_deref())
+                    .await
+                    .context("Invalid caCrt2 or signingCrt2 in config.json")?,
+            ),
+            (None, None) => None,
+            (None, Some(_)) => bail!("signingCrt2 in config.json requires caCrt2"),
+        };
+        Ok(Docker {
+            idc: Default::default(),
+            issuer,
+            alt_ca,
+        })
+    }
+
+    /// Get the root stored in the database, and generate it if missing
+    async fn db_issuer(db: &SqlitePool) -> Result<crt::Issuer> {
         let r = query!("SELECT `value` FROM `kvp` WHERE `key` = ?", "ca_key")
             .fetch_optional(db)
             .await?;
@@ -330,11 +360,23 @@ impl Docker {
             crt
         };
 
-        Ok(Docker {
-            idc: Default::default(),
-            ca_crt,
-            ca_key,
-        })
+        Ok(crt::Issuer::from_root(ca_key, ca_crt))
+    }
+
+    /// Names and stripped values of the template variables with the trusted CAs.
+    /// The names in upper case are used for the environment of services
+    fn ca_variables(&self) -> Vec<(&'static str, &str)> {
+        let ca = &self.issuer.certs;
+        let alt = self.alt_ca.as_ref();
+        [
+            ("ca_pem", Some(&ca.root)),
+            ("ca_sign", ca.signing.as_ref()),
+            ("ca_pem2", alt.map(|v| &v.root)),
+            ("ca_sign2", alt.and_then(|v| v.signing.as_ref())),
+        ]
+        .into_iter()
+        .filter_map(|(name, crt)| Some((name, crt::strip(crt?))))
+        .collect()
     }
 
     pub fn next_id(&self) -> i64 {
@@ -419,7 +461,10 @@ async fn deploy_server_inner2(
 
     let mut extra_env = HashMap::new();
     if description_template.contains("ssl_service") {
-        variables.insert("ca_pem".into(), "TEMP".into());
+        let ca_variables = state.docker.ca_variables();
+        for (name, _) in &ca_variables {
+            variables.insert((*name).into(), "TEMP".into());
+        }
         variables.insert("ssl_key".into(), "TEMP".into());
         variables.insert("ssl_pem".into(), "TEMP".into());
         let description_str =
@@ -430,10 +475,9 @@ async fn deploy_server_inner2(
         if let (Some(ssl_service), Some(ssl_identity)) =
             (description.ssl_service, description.ssl_identity)
         {
-            let ca_key = &state.docker.ca_key;
-            let ca_crt = &state.docker.ca_crt;
             let my_key = crt::generate_key().await.context("generate_key")?;
-            let my_srs = crt::generate_srs(&my_key, &format!("{ssl_identity}.{ssl_service}"))
+            let my_name = format!("{ssl_identity}.{ssl_service}");
+            let my_srs = crt::generate_srs(&my_key, &my_name)
                 .await
                 .context("generate_srs")?;
 
@@ -442,18 +486,25 @@ async fn deploy_server_inner2(
                 Some(Subcert::More(vec)) => vec,
                 None => Vec::new(),
             };
-            let my_crt = crt::generate_crt(ca_key, ca_crt, &my_srs, &ssl_subcerts, 999)
+            let my_crt = state
+                .docker
+                .issuer
+                .issue(&my_srs, &my_name, &ssl_subcerts, crt::SERVICE_CRT_DAYS)
                 .await
-                .context("generate_crt")?;
-            variables.insert("ca_pem".into(), crt::strip(ca_crt).to_string().into());
+                .context("issue")?;
+            for (name, crt) in ca_variables {
+                variables.insert(name.into(), crt.to_string().into());
+                extra_env.insert(name.to_uppercase(), crt.to_string());
+            }
             variables.insert("ssl_key".into(), crt::strip(&my_key).to_string().into());
             variables.insert("ssl_pem".into(), crt::strip(&my_crt).to_string().into());
-            extra_env.insert("CA_PEM".to_string(), crt::strip(ca_crt).to_string());
             let service_uc = ssl_service.to_uppercase();
             extra_env.insert(format!("{service_uc}_KEY"), crt::strip(&my_key).to_string());
             extra_env.insert(format!("{service_uc}_PEM"), crt::strip(&my_crt).to_string());
         } else {
-            variables.remove("ca_pem");
+            for (name, _) in ca_variables {
+                variables.remove(name);
+            }
             variables.remove("ssl_key");
             variables.remove("ssl_pem");
         }
@@ -969,4 +1020,128 @@ pub async fn list_deployment_history(
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crt::tests::{intermediate, verify};
+
+    /// What a service gets from a deployment
+    struct Deployed {
+        trusted: String,
+        crt: String,
+        names: Vec<&'static str>,
+    }
+
+    async fn deploy(db: &SqlitePool, config: Config) -> Deployed {
+        let docker = Docker::new(db, &config).await.unwrap();
+        let name = "production.rustweb";
+        let key = crt::generate_key().await.unwrap();
+        let srs = crt::generate_srs(&key, name).await.unwrap();
+        let vars = docker.ca_variables();
+        Deployed {
+            trusted: vars
+                .iter()
+                .map(|(_, v)| {
+                    format!("-----BEGIN CERTIFICATE-----\n{v}\n-----END CERTIFICATE-----\n")
+                })
+                .collect(),
+            crt: docker.issuer.issue(&srs, name, &[], 1).await.unwrap(),
+            names: vars.iter().map(|(name, _)| *name).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn root_replacement() {
+        // Each connection to :memory: is its own database, so only use one
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE `kvp` (`key` TEXT PRIMARY KEY, `value` TEXT)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let old_root = Docker::new(&db, &Config::default())
+            .await
+            .unwrap()
+            .issuer
+            .certs
+            .root;
+        let root_key = crt::generate_key().await.unwrap();
+        let root = crt::generate_ca_crt(&root_key).await.unwrap();
+        let (key, signing) = intermediate(&root_key, &root, "CA:TRUE").await;
+
+        let new_primary = || Config {
+            ca_crt: Some(root.clone()),
+            signing_crt: Some(signing.clone()),
+            signing_key: Some(key.clone()),
+            ..Default::default()
+        };
+        let steps = [
+            deploy(&db, Config::default()).await,
+            deploy(
+                &db,
+                Config {
+                    ca_crt2: Some(root.clone()),
+                    signing_crt2: Some(signing.clone()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            deploy(
+                &db,
+                Config {
+                    ca_crt2: Some(old_root),
+                    ..new_primary()
+                },
+            )
+            .await,
+            deploy(&db, new_primary()).await,
+        ];
+        let names: Vec<_> = steps.iter().map(|v| v.names.as_slice()).collect();
+        assert_eq!(
+            names,
+            [
+                &["ca_pem"][..],
+                &["ca_pem", "ca_pem2", "ca_sign2"],
+                &["ca_pem", "ca_sign", "ca_pem2"],
+                &["ca_pem", "ca_sign"],
+            ]
+        );
+
+        // Services from two consecutive steps run at the same time, and must accept
+        // each other. Skipping a step does not work.
+        for (i, a) in steps.iter().enumerate() {
+            for (j, b) in steps.iter().enumerate() {
+                let accepted = verify(&a.trusted, &b.crt).await;
+                if i.abs_diff(j) <= 1 {
+                    assert!(accepted, "{i} should accept {j}");
+                }
+            }
+        }
+        assert!(!verify(&steps[0].trusted, &steps[2].crt).await);
+        assert!(!verify(&steps[3].trusted, &steps[1].crt).await);
+    }
+
+    #[tokio::test]
+    async fn incomplete_config() {
+        let db = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        for config in [
+            Config {
+                signing_crt: Some("x".into()),
+                signing_key: Some("x".into()),
+                ..Default::default()
+            },
+            Config {
+                ca_crt: Some("x".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = Docker::new(&db, &config).await.err().unwrap();
+            assert!(err.to_string().contains("set together"), "{err}");
+        }
+    }
 }

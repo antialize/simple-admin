@@ -30,6 +30,33 @@ pub struct Config {
     pub vanta_hosts_resource: Option<String>,
     #[serde(default)]
     pub vanta_developer_resource: Option<String>,
+    /// The primary CA, which everything is issued from. When unset the root in the
+    /// database is used. All three must be set together: `ca_crt` is the public
+    /// certificate (PEM) of the root, and `signing_crt` and `signing_key` are an
+    /// intermediate signed by it. Never put the private key of the root on this server.
+    #[serde(default)]
+    pub ca_crt: Option<String>,
+    #[serde(default)]
+    pub signing_crt: Option<String>,
+    #[serde(default)]
+    pub signing_key: Option<String>,
+    /// An alternative CA that is trusted, but not issued from. `signing_crt2` is only
+    /// needed if the CA has an intermediate.
+    ///
+    /// Services get the primary CA as `CA_PEM` and `CA_SIGN`, and the alternative one
+    /// as `CA_PEM2` and `CA_SIGN2`, each only when present. To replace the root:
+    ///
+    /// 1. Set the new one as the alternative, and redeploy all services.
+    /// 2. Swap the two, and redeploy all services.
+    /// 3. Remove the alternative, and redeploy all services.
+    ///
+    /// Services that use the certificates as template variables, e.g. `{{{ca_pem}}}`, need
+    /// a fresh deployment from their template. A redeployment reuses the already rendered
+    /// description, so only the environment gets the new certificates.
+    #[serde(default)]
+    pub ca_crt2: Option<String>,
+    #[serde(default)]
+    pub signing_crt2: Option<String>,
 }
 
 pub fn read_config() -> Result<Config> {
