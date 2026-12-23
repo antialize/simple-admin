@@ -91,7 +91,8 @@ impl PartialOrd for FiniteF64 {
 
 impl Ord for FiniteF64 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap()
+        // Compare the inner floats, PartialOrd for FiniteF64 is defined through this
+        self.0.partial_cmp(&other.0).unwrap()
     }
 }
 
@@ -142,5 +143,19 @@ impl ToFinite for Option<f64> {
             Some(v) => Ok(Some(v.try_into()?)),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordering() {
+        let f = |v: f64| v.to_finite().unwrap();
+        assert!(f(1.0) < f(2.0));
+        assert_eq!(f(-1.0).max(f(-2.0)), f(-1.0));
+        // Ord must agree with PartialEq
+        assert_eq!(f(-0.0).cmp(&f(0.0)), std::cmp::Ordering::Equal);
     }
 }
